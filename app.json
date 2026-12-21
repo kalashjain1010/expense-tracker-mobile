@@ -22,8 +22,7 @@
         "monochromeImage": "./assets/android-icon-monochrome.png"
       },
       "permissions": [
-        "android.permission.READ_SMS",
-        "android.permission.RECEIVE_SMS"
+        "android.permission.READ_SMS"
       ],
       "intentFilters": [
         {
