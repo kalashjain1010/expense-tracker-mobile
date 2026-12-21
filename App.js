@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import {
   ActivityIndicator,
   FlatList,
@@ -13,10 +13,18 @@ import {
   View,
 } from 'react-native'
 import * as WebBrowser from 'expo-web-browser'
-import { confirmImport, fetchMe, logout, mobileLoginUrl, suggestImport } from '../lib/api'
-import { CATEGORY_LABELS, EXPENSE_CATEGORIES, formatINR } from '../lib/format'
-import { ensureSmsPermission, isSmsSupported, listInboxSince } from '../lib/sms'
-import { filterAndParseMessages } from '../lib/smsParse'
+import {
+  confirmImport,
+  fetchMe,
+  isOfflineError,
+  isSessionExpiredError,
+  logout,
+  mobileLoginUrl,
+  suggestImport,
+} from './src/lib/api'
+import { CATEGORY_LABELS, EXPENSE_CATEGORIES, formatINR } from './src/lib/format'
+import { ensureSmsPermission, isSmsSupported, listInboxSince } from './src/lib/sms'
+import { filterAndParseMessages } from './src/lib/smsParse'
 import {
   addSeenKeys,
   getImportPref,
@@ -28,7 +36,7 @@ import {
   setLastCheckedMs,
   setPending,
   setToken,
-} from '../lib/storage'
+} from './src/lib/storage'
 
 WebBrowser.maybeCompleteAuthSession()
 
@@ -42,6 +50,8 @@ export default function App() {
   const [error, setError] = useState('')
   const [review, setReview] = useState(null)
   const [liveTimer, setLiveTimer] = useState(null)
+  const [smsBlocked, setSmsBlocked] = useState(false)
+  const fetchingRef = useRef(false)
 
   const refreshUser = useCallback(async () => {
     const token = await getToken()
@@ -54,10 +64,21 @@ export default function App() {
       setUser(data?.user || null)
       if (!data?.user) await setToken(null)
       return data?.user || null
-    } catch {
+    } catch (e) {
+      if (isOfflineError(e)) {
+        // Keep the saved token and queue usable offline; the real profile loads on the next successful call.
+        setUser((prev) => prev || { offline: true })
+        setError(e.message)
+        return null
+      }
       setUser(null)
       return null
     }
+  }, [])
+
+  const showError = useCallback((e) => {
+    if (isSessionExpiredError(e)) setUser(null)
+    setError(e?.message || String(e))
   }, [])
 
   useEffect(() => {
@@ -95,7 +116,8 @@ export default function App() {
           noteDraft: s.noteDraft || '',
           confidence: s.confidence,
         })
-      } catch {
+      } catch (e) {
+        if (isSessionExpiredError(e)) throw e
         enriched.push({ ...p, category: 'others', noteDraft: `UPI ${p.merchant} ₹${p.amount}`, confidence: 0.3 })
       }
     }
@@ -105,28 +127,45 @@ export default function App() {
     return enriched.length
   }, [])
 
-  const runFetch = useCallback(async () => {
-    setBusy(true)
-    setError('')
-    setStatus('Reading SMS…')
-    try {
-      const ok = await ensureSmsPermission()
-      if (!ok) throw new Error('SMS permission is required')
-      const last = await getLastCheckedMs()
-      // First run: look back 7 days
-      const minDateMs = last > 0 ? last : Date.now() - 7 * 24 * 60 * 60 * 1000
-      const messages = await listInboxSince(minDateMs, 300)
-      const parsed = filterAndParseMessages(messages)
-      const n = await enqueueParsed(parsed)
-      await setLastCheckedMs(Date.now())
-      setStatus(n ? `Found ${n} new debit(s)` : 'No new debit SMS')
-    } catch (e) {
-      setError(e.message || String(e))
-      setStatus('')
-    } finally {
-      setBusy(false)
-    }
-  }, [enqueueParsed])
+  const runFetch = useCallback(
+    async ({ prompt = true } = {}) => {
+      // Live polling can fire while a slow fetch is still enriching; overlapping runs would double-enqueue.
+      if (fetchingRef.current) return
+      fetchingRef.current = true
+      setBusy(true)
+      setError('')
+      setStatus('Reading SMS…')
+      try {
+        if (user?.offline) await refreshUser()
+        if (!isSmsSupported()) {
+          throw new Error('SMS reading needs the custom Android build (Expo Go cannot read SMS).')
+        }
+        const perm = await ensureSmsPermission({ prompt })
+        setSmsBlocked(perm === 'blocked')
+        if (perm === 'blocked') {
+          throw new Error('SMS permission is turned off. Open Settings → Permissions → SMS and allow it.')
+        }
+        if (perm !== 'granted') throw new Error('SMS permission is required to import debits.')
+        const last = await getLastCheckedMs()
+        // First run: look back 7 days
+        const minDateMs = last > 0 ? last : Date.now() - 7 * 24 * 60 * 60 * 1000
+        const startedAt = Date.now()
+        const messages = await listInboxSince(minDateMs, 300)
+        const parsed = filterAndParseMessages(messages)
+        const n = await enqueueParsed(parsed)
+        // Use the query start time so SMS arriving while suggestions load are picked up next run.
+        await setLastCheckedMs(startedAt)
+        setStatus(n ? `Found ${n} new debit(s)` : 'No new debit SMS')
+      } catch (e) {
+        showError(e)
+        setStatus('')
+      } finally {
+        fetchingRef.current = false
+        setBusy(false)
+      }
+    },
+    [enqueueParsed, showError, user, refreshUser],
+  )
 
   // Live mode: poll inbox every 25s while app is open
   useEffect(() => {
@@ -137,7 +176,7 @@ export default function App() {
     }
     runFetch()
     const id = setInterval(() => {
-      runFetch()
+      runFetch({ prompt: false })
     }, 25000)
     setLiveTimer(id)
     return () => clearInterval(id)
@@ -146,7 +185,13 @@ export default function App() {
 
   async function onLogin() {
     setError('')
-    const result = await WebBrowser.openAuthSessionAsync(mobileLoginUrl(), 'expensetracker://auth/callback')
+    let result
+    try {
+      result = await WebBrowser.openAuthSessionAsync(mobileLoginUrl(), 'expensetracker://auth/callback')
+    } catch (e) {
+      setError(e?.message || 'Could not open sign-in')
+      return
+    }
     if (result.type !== 'success' || !result.url) {
       setError('Sign-in cancelled')
       return
@@ -205,7 +250,8 @@ export default function App() {
       setReview(null)
       setStatus('Saved to your Google Sheet')
     } catch (e) {
-      setError(e.message || String(e))
+      if (isSessionExpiredError(e)) setReview(null)
+      showError(e)
     } finally {
       setBusy(false)
     }
@@ -253,8 +299,11 @@ export default function App() {
     <SafeAreaView style={styles.screen}>
       <View style={styles.top}>
         <View style={{ flex: 1 }}>
-          <Text style={styles.hello}>Hi {user.name || user.email}</Text>
-          <Text style={styles.muted}>Pending: {pending.length}</Text>
+          <Text style={styles.hello}>Hi {user.name || user.email || 'there'}</Text>
+          <Text style={styles.muted}>
+            Pending: {pending.length}
+            {user.offline ? ' · offline' : ''}
+          </Text>
         </View>
         <Pressable onPress={onLogout}>
           <Text style={styles.link}>Sign out</Text>
@@ -282,11 +331,16 @@ export default function App() {
             ? 'Polls SMS about every 25s while this screen is open.'
             : 'Tap the button to import SMS since last check (or last 7 days first time).'}
         </Text>
-        <Pressable style={[styles.primaryBtn, busy && styles.disabled]} onPress={runFetch} disabled={busy}>
+        <Pressable style={[styles.primaryBtn, busy && styles.disabled]} onPress={() => runFetch()} disabled={busy}>
           <Text style={styles.primaryBtnText}>{busy ? 'Working…' : 'Import since last check'}</Text>
         </Pressable>
         {status ? <Text style={styles.status}>{status}</Text> : null}
         {error ? <Text style={styles.error}>{error}</Text> : null}
+        {smsBlocked ? (
+          <Pressable onPress={() => Linking.openSettings()}>
+            <Text style={[styles.link, { marginTop: 8 }]}>Open app settings</Text>
+          </Pressable>
+        ) : null}
       </View>
 
       <Text style={styles.section}>To confirm</Text>
